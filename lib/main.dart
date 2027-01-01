@@ -25,7 +25,7 @@ class LocalStore {
     final folder = await getDatabasesPath();
     _database = await openDatabase(
       p.join(folder, 'iraqi_accounting.db'),
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE items (
@@ -39,6 +39,16 @@ class LocalStore {
             created_at TEXT NOT NULL
           )
         ''');
+        await db.execute('CREATE TABLE warehouses (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, location TEXT NOT NULL DEFAULT \'\')');
+        await db.execute('CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, warehouse_id INTEGER NOT NULL, movement_type TEXT NOT NULL, quantity REAL NOT NULL, note TEXT NOT NULL DEFAULT \'\', created_at TEXT NOT NULL, FOREIGN KEY(item_id) REFERENCES items(id), FOREIGN KEY(warehouse_id) REFERENCES warehouses(id))');
+        await db.insert('warehouses', {'name': 'المخزن الرئيسي', 'location': ''});
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await db.execute('CREATE TABLE warehouses (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, location TEXT NOT NULL DEFAULT \'\')');
+          await db.execute('CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, warehouse_id INTEGER NOT NULL, movement_type TEXT NOT NULL, quantity REAL NOT NULL, note TEXT NOT NULL DEFAULT \'\', created_at TEXT NOT NULL, FOREIGN KEY(item_id) REFERENCES items(id), FOREIGN KEY(warehouse_id) REFERENCES warehouses(id))');
+          await db.insert('warehouses', {'name': 'المخزن الرئيسي', 'location': ''});
+        }
       },
     );
     return _database!;
@@ -78,7 +88,37 @@ class LocalStore {
 
   Future<void> deleteItem(int id) async {
     final db = await database;
+    final count = Sqflite.firstIntValue(await db.rawQuery('SELECT COUNT(*) FROM stock_movements WHERE item_id = ?', [id])) ?? 0;
+    if (count > 0) throw Exception('لا يمكن حذف مادة لها حركات مخزنية');
     await db.delete('items', where: 'id = ?', whereArgs: [id]);
+  }
+
+  Future<List<Map<String, Object?>>> getWarehouses() async {
+    final db = await database;
+    return db.query('warehouses', orderBy: 'name');
+  }
+
+  Future<void> addWarehouse(String name, String location) async {
+    final db = await database;
+    await db.insert('warehouses', {'name': name.trim(), 'location': location.trim()});
+  }
+
+  Future<List<Map<String, Object?>>> getStockMovements() async {
+    final db = await database;
+    return db.rawQuery('SELECT m.id, m.movement_type, m.quantity, m.note, m.created_at, i.name AS item_name, w.name AS warehouse_name FROM stock_movements m JOIN items i ON i.id = m.item_id JOIN warehouses w ON w.id = m.warehouse_id ORDER BY m.id DESC');
+  }
+
+  Future<void> addStockMovement({required int itemId, required int warehouseId, required String type, required double quantity, required String note}) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('items', columns: ['quantity'], where: 'id = ?', whereArgs: [itemId], limit: 1);
+      if (rows.isEmpty) throw Exception('المادة غير موجودة');
+      final current = (rows.first['quantity'] as num).toDouble();
+      final next = type == 'إدخال' ? current + quantity : current - quantity;
+      if (next < 0) throw Exception('الرصيد غير كافٍ لإجراء الإخراج');
+      await txn.update('items', {'quantity': next}, where: 'id = ?', whereArgs: [itemId]);
+      await txn.insert('stock_movements', {'item_id': itemId, 'warehouse_id': warehouseId, 'movement_type': type, 'quantity': quantity, 'note': note.trim(), 'created_at': DateTime.now().toIso8601String()});
+    });
   }
 }
 
@@ -111,7 +151,7 @@ class DashboardPage extends StatelessWidget {
     _Module('المبيعات', Icons.receipt_long, 'عرض فواتير المبيعات'),
     _Module('المشتريات', Icons.shopping_cart, 'فواتير الشراء والموردون'),
     _Module('المواد', Icons.inventory_2, 'إضافة وتعديل الأصناف'),
-    _Module('المخازن', Icons.warehouse, 'الأرصدة والحركات المخزنية'),
+    _Module('المخازن', Icons.warehouse, 'إدارة المخازن وحركات المواد'),
     _Module('الحسابات', Icons.account_balance_wallet, 'الزبائن والموردون والأرصدة'),
     _Module('سند قبض', Icons.call_received, 'تسجيل المقبوضات'),
     _Module('سند دفع', Icons.call_made, 'تسجيل المدفوعات'),
@@ -165,9 +205,9 @@ class DashboardPage extends StatelessWidget {
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
                           onTap: () {
-                            if (module.title == 'المواد') {
+                            if (module.title == 'المواد' || module.title == 'المخازن') {
                               Navigator.of(context).push(MaterialPageRoute(
-                                builder: (_) => const ItemsPage(),
+                                builder: (_) => module.title == 'المواد' ? const ItemsPage() : const WarehousesPage(),
                               ));
                             } else {
                               ScaffoldMessenger.of(context).showSnackBar(
@@ -429,6 +469,80 @@ class _ItemEditorState extends State<_ItemEditor> {
       ),
     );
   }
+}
+
+class WarehousesPage extends StatefulWidget {
+  const WarehousesPage({super.key});
+  @override
+  State<WarehousesPage> createState() => _WarehousesPageState();
+}
+
+class _WarehousesPageState extends State<WarehousesPage> {
+  late Future<List<Map<String, Object?>>> _warehouses;
+  late Future<List<Map<String, Object?>>> _movements;
+  @override
+  void initState() { super.initState(); _refresh(); }
+  void _refresh() { _warehouses = LocalStore.instance.getWarehouses(); _movements = LocalStore.instance.getStockMovements(); }
+
+  Future<void> _addWarehouse() async {
+    final name = TextEditingController();
+    final location = TextEditingController();
+    final ok = await showDialog<bool>(context: context, builder: (context) => AlertDialog(
+      title: const Text('إضافة مخزن'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: name, decoration: const InputDecoration(labelText: 'اسم المخزن')),
+        TextField(controller: location, decoration: const InputDecoration(labelText: 'الموقع')),
+      ]),
+      actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')), FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('حفظ'))],
+    ));
+    if (ok == true && name.text.trim().isNotEmpty) {
+      try { await LocalStore.instance.addWarehouse(name.text, location.text); if (mounted) setState(_refresh); }
+      on DatabaseException { if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('اسم المخزن مستخدم مسبقاً'))); }
+    }
+    name.dispose(); location.dispose();
+  }
+
+  Future<void> _newMovement() async {
+    final items = await LocalStore.instance.getItems();
+    final warehouses = await LocalStore.instance.getWarehouses();
+    if (!mounted) return;
+    if (items.isEmpty || warehouses.isEmpty) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أضف مادة ومخزناً أولاً'))); return; }
+    final formKey = GlobalKey<FormState>();
+    int itemId = items.first['id'] as int;
+    int warehouseId = warehouses.first['id'] as int;
+    String type = 'إدخال';
+    final qty = TextEditingController();
+    final note = TextEditingController();
+    final ok = await showDialog<bool>(context: context, builder: (context) => StatefulBuilder(builder: (context, setDialog) => AlertDialog(
+      title: const Text('حركة مخزنية جديدة'),
+      content: SizedBox(width: 420, child: Form(key: formKey, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        DropdownButtonFormField<int>(value: itemId, decoration: const InputDecoration(labelText: 'المادة'), items: items.map((e) => DropdownMenuItem<int>(value: e['id'] as int, child: Text(e['name'] as String))).toList(), onChanged: (v) => setDialog(() => itemId = v!)),
+        DropdownButtonFormField<int>(value: warehouseId, decoration: const InputDecoration(labelText: 'المخزن'), items: warehouses.map((e) => DropdownMenuItem<int>(value: e['id'] as int, child: Text(e['name'] as String))).toList(), onChanged: (v) => setDialog(() => warehouseId = v!)),
+        DropdownButtonFormField<String>(value: type, decoration: const InputDecoration(labelText: 'نوع الحركة'), items: const [DropdownMenuItem(value: 'إدخال', child: Text('إدخال للمخزن')), DropdownMenuItem(value: 'إخراج', child: Text('إخراج من المخزن'))], onChanged: (v) => setDialog(() => type = v!)),
+        TextFormField(controller: qty, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'الكمية'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n <= 0 ? 'أدخل كمية أكبر من صفر' : null; }),
+        TextField(controller: note, decoration: const InputDecoration(labelText: 'ملاحظات')),
+      ])))),
+      actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')), FilledButton(onPressed: () { if (formKey.currentState!.validate()) Navigator.pop(context, true); }, child: const Text('تسجيل الحركة'))],
+    )));
+    if (ok == true) {
+      try { await LocalStore.instance.addStockMovement(itemId: itemId, warehouseId: warehouseId, type: type, quantity: double.parse(qty.text.trim()), note: note.text); if (mounted) setState(_refresh); }
+      catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')))); }
+    }
+    qty.dispose(); note.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('المخازن والحركات المخزنية')),
+    floatingActionButton: PopupMenuButton<String>(tooltip: 'إضافة', icon: const Icon(Icons.add), onSelected: (v) => v == 'warehouse' ? _addWarehouse() : _newMovement(), itemBuilder: (_) => const [PopupMenuItem(value: 'warehouse', child: Text('إضافة مخزن')), PopupMenuItem(value: 'movement', child: Text('تسجيل حركة مخزنية'))]),
+    body: ListView(padding: const EdgeInsets.all(12), children: [
+      const Text('المخازن', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      FutureBuilder<List<Map<String, Object?>>>(future: _warehouses, builder: (context, s) { if (!s.hasData) return const LinearProgressIndicator(); return Column(children: s.data!.map((w) => Card(child: ListTile(leading: const Icon(Icons.warehouse_outlined), title: Text(w['name'] as String), subtitle: Text((w['location'] as String).isEmpty ? 'بدون تحديد موقع' : w['location'] as String)))).toList()); }),
+      const SizedBox(height: 18),
+      const Text('آخر الحركات المخزنية', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+      FutureBuilder<List<Map<String, Object?>>>(future: _movements, builder: (context, s) { if (!s.hasData) return const LinearProgressIndicator(); if (s.data!.isEmpty) return const Padding(padding: EdgeInsets.all(18), child: Text('لا توجد حركات مسجلة بعد')); return Column(children: s.data!.map((m) { final incoming = m['movement_type'] == 'إدخال'; return Card(child: ListTile(leading: Icon(incoming ? Icons.south_west : Icons.north_east, color: incoming ? Colors.green : Colors.red), title: Text('${m['item_name']} — ${m['movement_type']}'), subtitle: Text('المخزن: ${m['warehouse_name']} | الكمية: ${m['quantity']}'))); }).toList()); }),
+    ]),
+  );
 }
 
 class _Module {
