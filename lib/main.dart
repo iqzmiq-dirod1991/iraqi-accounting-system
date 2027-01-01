@@ -132,20 +132,27 @@ class LocalStore {
     return db.rawQuery('SELECT p.*, w.name AS warehouse_name FROM purchase_invoices p JOIN warehouses w ON w.id = p.warehouse_id ORDER BY p.id DESC');
   }
 
-  Future<void> createPurchaseInvoice({required String invoiceNo, required String supplier, required int warehouseId, required int itemId, required double quantity, required double unitPrice}) async {
-    if (quantity <= 0 || unitPrice < 0) throw Exception('تحقق من الكمية والسعر');
+  Future<void> createPurchaseInvoice({required String invoiceNo, required String supplier, required int warehouseId, required List<Map<String, num>> lines}) async {
+    if (lines.isEmpty) throw Exception('الفاتورة لا تحتوي على مواد');
+    for (final line in lines) { if ((line['quantity'] ?? 0) <= 0 || (line['unit_price'] ?? -1) < 0) throw Exception('تحقق من الكميات والأسعار'); }
     final db = await database;
     await db.transaction((txn) async {
-      final item = await txn.query('items', columns: ['name'], where: 'id = ?', whereArgs: [itemId], limit: 1);
-      if (item.isEmpty) throw Exception('المادة غير موجودة');
-      final total = quantity * unitPrice;
+      var total = 0.0;
+      for (final line in lines) { total += line['quantity']!.toDouble() * line['unit_price']!.toDouble(); }
       final now = DateTime.now().toIso8601String();
       final invoiceId = await txn.insert('purchase_invoices', {'invoice_no': invoiceNo.trim(), 'supplier': supplier.trim(), 'warehouse_id': warehouseId, 'total': total, 'created_at': now});
-      await txn.insert('purchase_lines', {'invoice_id': invoiceId, 'item_id': itemId, 'quantity': quantity, 'unit_price': unitPrice, 'line_total': total});
-      final rows = await txn.query('items', columns: ['quantity'], where: 'id = ?', whereArgs: [itemId], limit: 1);
-      final balance = (rows.first['quantity'] as num).toDouble() + quantity;
-      await txn.update('items', {'quantity': balance, 'purchase_price': unitPrice}, where: 'id = ?', whereArgs: [itemId]);
-      await txn.insert('stock_movements', {'item_id': itemId, 'warehouse_id': warehouseId, 'movement_type': 'إدخال', 'quantity': quantity, 'note': 'فاتورة شراء رقم ${invoiceNo.trim()}', 'created_at': now});
+      for (final line in lines) {
+        final itemId = line['item_id']!.toInt();
+        final quantity = line['quantity']!.toDouble();
+        final unitPrice = line['unit_price']!.toDouble();
+        final rows = await txn.query('items', columns: ['quantity'], where: 'id = ?', whereArgs: [itemId], limit: 1);
+        if (rows.isEmpty) throw Exception('إحدى المواد غير موجودة');
+        final lineTotal = quantity * unitPrice;
+        await txn.insert('purchase_lines', {'invoice_id': invoiceId, 'item_id': itemId, 'quantity': quantity, 'unit_price': unitPrice, 'line_total': lineTotal});
+        final balance = (rows.first['quantity'] as num).toDouble() + quantity;
+        await txn.update('items', {'quantity': balance, 'purchase_price': unitPrice}, where: 'id = ?', whereArgs: [itemId]);
+        await txn.insert('stock_movements', {'item_id': itemId, 'warehouse_id': warehouseId, 'movement_type': 'إدخال', 'quantity': quantity, 'note': 'فاتورة شراء رقم ${invoiceNo.trim()}', 'created_at': now});
+      }
     });
   }
 }
@@ -271,6 +278,13 @@ class DashboardPage extends StatelessWidget {
   }
 }
 
+class _PurchaseDraftRow {
+  _PurchaseDraftRow(this.itemId, String initialPrice) : price = TextEditingController(text: initialPrice);
+  int itemId;
+  final quantity = TextEditingController(text: '1');
+  final TextEditingController price;
+}
+
 class PurchasesPage extends StatefulWidget {
   const PurchasesPage({super.key});
   @override State<PurchasesPage> createState() => _PurchasesPageState();
@@ -289,29 +303,36 @@ class _PurchasesPageState extends State<PurchasesPage> {
     final form = GlobalKey<FormState>();
     final no = TextEditingController();
     final supplier = TextEditingController();
-    final qty = TextEditingController(text: '1');
-    final price = TextEditingController(text: (items.first['purchase_price'] as num).toString());
-    int itemId = items.first['id'] as int;
     int warehouseId = warehouses.first['id'] as int;
+    final rows = <_PurchaseDraftRow>[ _PurchaseDraftRow(items.first['id'] as int, (items.first['purchase_price'] as num).toString()) ];
     final ok = await showDialog<bool>(context: context, builder: (context) => StatefulBuilder(builder: (context, setD) => AlertDialog(
       title: const Text('فاتورة شراء جديدة'),
-      content: SizedBox(width: 440, child: Form(key: form, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+      content: SizedBox(width: 520, child: Form(key: form, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
         TextFormField(controller: no, decoration: const InputDecoration(labelText: 'رقم الفاتورة'), validator: (v) => v == null || v.trim().isEmpty ? 'أدخل رقم الفاتورة' : null),
         TextFormField(controller: supplier, decoration: const InputDecoration(labelText: 'اسم المورد'), validator: (v) => v == null || v.trim().isEmpty ? 'أدخل اسم المورد' : null),
         DropdownButtonFormField<int>(value: warehouseId, decoration: const InputDecoration(labelText: 'المخزن'), items: warehouses.map((w) => DropdownMenuItem<int>(value: w['id'] as int, child: Text(w['name'] as String))).toList(), onChanged: (v) => setD(() => warehouseId = v!)),
-        DropdownButtonFormField<int>(value: itemId, decoration: const InputDecoration(labelText: 'المادة'), items: items.map((i) => DropdownMenuItem<int>(value: i['id'] as int, child: Text(i['name'] as String))).toList(), onChanged: (v) { setD(() { itemId = v!; final found = items.firstWhere((e) => e['id'] == v); price.text = (found['purchase_price'] as num).toString(); }); }),
-        TextFormField(controller: qty, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'الكمية'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n <= 0 ? 'أدخل كمية أكبر من صفر' : null; }),
-        TextFormField(controller: price, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'سعر شراء الوحدة'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n < 0 ? 'أدخل سعراً صحيحاً' : null; }),
+        const SizedBox(height: 12),
+        ...rows.asMap().entries.map((entry) {
+          final index = entry.key; final row = entry.value;
+          return Card(margin: const EdgeInsets.only(bottom: 8), child: Padding(padding: const EdgeInsets.all(8), child: Column(children: [
+            Row(children: [Text('المادة ${index + 1}', style: const TextStyle(fontWeight: FontWeight.bold)), const Spacer(), if (rows.length > 1) IconButton(onPressed: () => setD(() { rows.removeAt(index); }), icon: const Icon(Icons.close))]),
+            DropdownButtonFormField<int>(value: row.itemId, decoration: const InputDecoration(labelText: 'المادة'), items: items.map((i) => DropdownMenuItem<int>(value: i['id'] as int, child: Text(i['name'] as String))).toList(), onChanged: (v) => setD(() { row.itemId = v!; final selected = items.firstWhere((e) => e['id'] == v); row.price.text = (selected['purchase_price'] as num).toString(); })),
+            Row(children: [Expanded(child: TextFormField(controller: row.quantity, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'الكمية'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n <= 0 ? 'كمية غير صحيحة' : null; })), const SizedBox(width: 8), Expanded(child: TextFormField(controller: row.price, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'سعر الوحدة'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n < 0 ? 'سعر غير صحيح' : null; }))]),
+          ])));
+        }),
+        Align(alignment: Alignment.centerRight, child: TextButton.icon(onPressed: () => setD(() => rows.add(_PurchaseDraftRow(items.first['id'] as int, (items.first['purchase_price'] as num).toString()))), icon: const Icon(Icons.add), label: const Text('إضافة مادة أخرى'))),
       ])))),
       actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')), FilledButton(onPressed: () { if (form.currentState!.validate()) Navigator.pop(context, true); }, child: const Text('اعتماد الفاتورة'))],
     )));
     if (ok == true) {
-      try { await LocalStore.instance.createPurchaseInvoice(invoiceNo: no.text, supplier: supplier.text, warehouseId: warehouseId, itemId: itemId, quantity: double.parse(qty.text), unitPrice: double.parse(price.text)); if (mounted) setState(_refresh); }
-      catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')))); }
+      try {
+        final lines = rows.map((r) => <String, num>{'item_id': r.itemId, 'quantity': double.parse(r.quantity.text.trim()), 'unit_price': double.parse(r.price.text.trim())}).toList();
+        await LocalStore.instance.createPurchaseInvoice(invoiceNo: no.text, supplier: supplier.text, warehouseId: warehouseId, lines: lines);
+        if (mounted) setState(_refresh);
+      } catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')))); }
     }
-    no.dispose(); supplier.dispose(); qty.dispose(); price.dispose();
+    no.dispose(); supplier.dispose(); for (final row in rows) { row.quantity.dispose(); row.price.dispose(); }
   }
-
   @override Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('فواتير المشتريات')),
     floatingActionButton: FloatingActionButton.extended(onPressed: _newInvoice, icon: const Icon(Icons.add), label: const Text('فاتورة شراء')),
