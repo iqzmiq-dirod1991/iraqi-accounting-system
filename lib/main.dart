@@ -25,7 +25,7 @@ class LocalStore {
     final folder = await getDatabasesPath();
     _database = await openDatabase(
       p.join(folder, 'iraqi_accounting.db'),
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE items (
@@ -42,6 +42,7 @@ class LocalStore {
         await db.execute('CREATE TABLE warehouses (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, location TEXT NOT NULL DEFAULT \'\')');
         await db.execute('CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, warehouse_id INTEGER NOT NULL, movement_type TEXT NOT NULL, quantity REAL NOT NULL, note TEXT NOT NULL DEFAULT \'\', created_at TEXT NOT NULL, FOREIGN KEY(item_id) REFERENCES items(id), FOREIGN KEY(warehouse_id) REFERENCES warehouses(id))');
         await db.insert('warehouses', {'name': 'المخزن الرئيسي', 'location': ''});
+        await _createPurchaseTables(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
@@ -49,6 +50,7 @@ class LocalStore {
           await db.execute('CREATE TABLE stock_movements (id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, warehouse_id INTEGER NOT NULL, movement_type TEXT NOT NULL, quantity REAL NOT NULL, note TEXT NOT NULL DEFAULT \'\', created_at TEXT NOT NULL, FOREIGN KEY(item_id) REFERENCES items(id), FOREIGN KEY(warehouse_id) REFERENCES warehouses(id))');
           await db.insert('warehouses', {'name': 'المخزن الرئيسي', 'location': ''});
         }
+        if (oldVersion < 3) { await _createPurchaseTables(db); }
       },
     );
     return _database!;
@@ -118,6 +120,32 @@ class LocalStore {
       if (next < 0) throw Exception('الرصيد غير كافٍ لإجراء الإخراج');
       await txn.update('items', {'quantity': next}, where: 'id = ?', whereArgs: [itemId]);
       await txn.insert('stock_movements', {'item_id': itemId, 'warehouse_id': warehouseId, 'movement_type': type, 'quantity': quantity, 'note': note.trim(), 'created_at': DateTime.now().toIso8601String()});
+    });
+  }
+  Future<void> _createPurchaseTables(DatabaseExecutor db) async {
+    await db.execute('CREATE TABLE purchase_invoices (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_no TEXT NOT NULL, supplier TEXT NOT NULL, warehouse_id INTEGER NOT NULL, total REAL NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(warehouse_id) REFERENCES warehouses(id))');
+    await db.execute('CREATE TABLE purchase_lines (id INTEGER PRIMARY KEY AUTOINCREMENT, invoice_id INTEGER NOT NULL, item_id INTEGER NOT NULL, quantity REAL NOT NULL, unit_price REAL NOT NULL, line_total REAL NOT NULL, FOREIGN KEY(invoice_id) REFERENCES purchase_invoices(id), FOREIGN KEY(item_id) REFERENCES items(id))');
+  }
+
+  Future<List<Map<String, Object?>>> getPurchaseInvoices() async {
+    final db = await database;
+    return db.rawQuery('SELECT p.*, w.name AS warehouse_name FROM purchase_invoices p JOIN warehouses w ON w.id = p.warehouse_id ORDER BY p.id DESC');
+  }
+
+  Future<void> createPurchaseInvoice({required String invoiceNo, required String supplier, required int warehouseId, required int itemId, required double quantity, required double unitPrice}) async {
+    if (quantity <= 0 || unitPrice < 0) throw Exception('تحقق من الكمية والسعر');
+    final db = await database;
+    await db.transaction((txn) async {
+      final item = await txn.query('items', columns: ['name'], where: 'id = ?', whereArgs: [itemId], limit: 1);
+      if (item.isEmpty) throw Exception('المادة غير موجودة');
+      final total = quantity * unitPrice;
+      final now = DateTime.now().toIso8601String();
+      final invoiceId = await txn.insert('purchase_invoices', {'invoice_no': invoiceNo.trim(), 'supplier': supplier.trim(), 'warehouse_id': warehouseId, 'total': total, 'created_at': now});
+      await txn.insert('purchase_lines', {'invoice_id': invoiceId, 'item_id': itemId, 'quantity': quantity, 'unit_price': unitPrice, 'line_total': total});
+      final rows = await txn.query('items', columns: ['quantity'], where: 'id = ?', whereArgs: [itemId], limit: 1);
+      final balance = (rows.first['quantity'] as num).toDouble() + quantity;
+      await txn.update('items', {'quantity': balance, 'purchase_price': unitPrice}, where: 'id = ?', whereArgs: [itemId]);
+      await txn.insert('stock_movements', {'item_id': itemId, 'warehouse_id': warehouseId, 'movement_type': 'إدخال', 'quantity': quantity, 'note': 'فاتورة شراء رقم ${invoiceNo.trim()}', 'created_at': now});
     });
   }
 }
@@ -205,7 +233,7 @@ class DashboardPage extends StatelessWidget {
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
                           onTap: () {
-                            if (module.title == 'المواد' || module.title == 'المخازن') {
+                            if (module.title == 'المشتريات') { Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PurchasesPage())); } else if (module.title == 'المواد' || module.title == 'المخازن') {
                               Navigator.of(context).push(MaterialPageRoute(
                                 builder: (_) => module.title == 'المواد' ? const ItemsPage() : const WarehousesPage(),
                               ));
@@ -241,6 +269,61 @@ class DashboardPage extends StatelessWidget {
       ),
     );
   }
+}
+
+class PurchasesPage extends StatefulWidget {
+  const PurchasesPage({super.key});
+  @override State<PurchasesPage> createState() => _PurchasesPageState();
+}
+
+class _PurchasesPageState extends State<PurchasesPage> {
+  late Future<List<Map<String, Object?>>> _invoices;
+  @override void initState() { super.initState(); _refresh(); }
+  void _refresh() { _invoices = LocalStore.instance.getPurchaseInvoices(); }
+
+  Future<void> _newInvoice() async {
+    final items = await LocalStore.instance.getItems();
+    final warehouses = await LocalStore.instance.getWarehouses();
+    if (!mounted) return;
+    if (items.isEmpty || warehouses.isEmpty) { ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('أضف مادة ومخزناً أولاً'))); return; }
+    final form = GlobalKey<FormState>();
+    final no = TextEditingController();
+    final supplier = TextEditingController();
+    final qty = TextEditingController(text: '1');
+    final price = TextEditingController(text: (items.first['purchase_price'] as num).toString());
+    int itemId = items.first['id'] as int;
+    int warehouseId = warehouses.first['id'] as int;
+    final ok = await showDialog<bool>(context: context, builder: (context) => StatefulBuilder(builder: (context, setD) => AlertDialog(
+      title: const Text('فاتورة شراء جديدة'),
+      content: SizedBox(width: 440, child: Form(key: form, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextFormField(controller: no, decoration: const InputDecoration(labelText: 'رقم الفاتورة'), validator: (v) => v == null || v.trim().isEmpty ? 'أدخل رقم الفاتورة' : null),
+        TextFormField(controller: supplier, decoration: const InputDecoration(labelText: 'اسم المورد'), validator: (v) => v == null || v.trim().isEmpty ? 'أدخل اسم المورد' : null),
+        DropdownButtonFormField<int>(value: warehouseId, decoration: const InputDecoration(labelText: 'المخزن'), items: warehouses.map((w) => DropdownMenuItem<int>(value: w['id'] as int, child: Text(w['name'] as String))).toList(), onChanged: (v) => setD(() => warehouseId = v!)),
+        DropdownButtonFormField<int>(value: itemId, decoration: const InputDecoration(labelText: 'المادة'), items: items.map((i) => DropdownMenuItem<int>(value: i['id'] as int, child: Text(i['name'] as String))).toList(), onChanged: (v) { setD(() { itemId = v!; final found = items.firstWhere((e) => e['id'] == v); price.text = (found['purchase_price'] as num).toString(); }); }),
+        TextFormField(controller: qty, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'الكمية'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n <= 0 ? 'أدخل كمية أكبر من صفر' : null; }),
+        TextFormField(controller: price, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'سعر شراء الوحدة'), validator: (v) { final n = double.tryParse((v ?? '').trim()); return n == null || n < 0 ? 'أدخل سعراً صحيحاً' : null; }),
+      ])))),
+      actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('إلغاء')), FilledButton(onPressed: () { if (form.currentState!.validate()) Navigator.pop(context, true); }, child: const Text('اعتماد الفاتورة'))],
+    )));
+    if (ok == true) {
+      try { await LocalStore.instance.createPurchaseInvoice(invoiceNo: no.text, supplier: supplier.text, warehouseId: warehouseId, itemId: itemId, quantity: double.parse(qty.text), unitPrice: double.parse(price.text)); if (mounted) setState(_refresh); }
+      catch (e) { if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.toString().replaceFirst('Exception: ', '')))); }
+    }
+    no.dispose(); supplier.dispose(); qty.dispose(); price.dispose();
+  }
+
+  @override Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('فواتير المشتريات')),
+    floatingActionButton: FloatingActionButton.extended(onPressed: _newInvoice, icon: const Icon(Icons.add), label: const Text('فاتورة شراء')),
+    body: FutureBuilder<List<Map<String, Object?>>>(future: _invoices, builder: (context, s) {
+      if (!s.hasData) return const Center(child: CircularProgressIndicator());
+      if (s.data!.isEmpty) return const Center(child: Text('لا توجد فواتير شراء مسجلة'));
+      return ListView.separated(padding: const EdgeInsets.all(12), itemCount: s.data!.length, separatorBuilder: (_, __) => const SizedBox(height: 6), itemBuilder: (context, index) {
+        final inv = s.data![index];
+        return Card(child: ListTile(leading: const Icon(Icons.receipt_long), title: Text('فاتورة ${inv['invoice_no']}'), subtitle: Text('المورد: ${inv['supplier']} | المخزن: ${inv['warehouse_name']}\nالتاريخ: ${inv['created_at']}'), isThreeLine: true, trailing: Text('${inv['total']}')));
+      });
+    }),
+  );
 }
 
 class ItemsPage extends StatefulWidget {
